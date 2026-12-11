@@ -260,14 +260,158 @@ impl TryInto<Fq> for blst_scalar {
     }
 }
 
+// Addition, subtraction and negation inline on aarch64: blst's own instruction
+// sequences (`add_mod_256`, `sub_mod_256` and `cneg_mod_256` from its aarch64
+// assembly, which `blst_fr_add`, `blst_fr_sub` and `blst_fr_cneg` call with the
+// modulus r), written into the caller instead of reached through a call. The
+// same instructions give the same limbs for every input, reduced or not, and
+// are branch-free as blst's are. An NTT butterfly is one multiplication, one
+// addition and one subtraction; on a phone's cores the two calls cost a 2^22
+// transform 11-17 % (Galaxy S23); on Apple's cores the call is cheap.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn add_limbs(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+    let [mut a0, mut a1, mut a2, mut a3] = *a;
+    // SAFETY: register arithmetic only; no memory is read or written.
+    unsafe {
+        core::arch::asm!(
+            "adds {a0}, {a0}, {b0}",
+            "adcs {a1}, {a1}, {b1}",
+            "adcs {a2}, {a2}, {b2}",
+            "adcs {a3}, {a3}, {b3}",
+            "adc  {c}, xzr, xzr",
+            "subs {t0}, {a0}, {n0}",
+            "sbcs {t1}, {a1}, {n1}",
+            "sbcs {t2}, {a2}, {n2}",
+            "sbcs {t3}, {a3}, {n3}",
+            "sbcs xzr, {c}, xzr",
+            "csel {a0}, {a0}, {t0}, lo",
+            "csel {a1}, {a1}, {t1}, lo",
+            "csel {a2}, {a2}, {t2}, lo",
+            "csel {a3}, {a3}, {t3}, lo",
+            a0 = inout(reg) a0,
+            a1 = inout(reg) a1,
+            a2 = inout(reg) a2,
+            a3 = inout(reg) a3,
+            b0 = in(reg) b[0],
+            b1 = in(reg) b[1],
+            b2 = in(reg) b[2],
+            b3 = in(reg) b[3],
+            n0 = in(reg) MODULUS[0],
+            n1 = in(reg) MODULUS[1],
+            n2 = in(reg) MODULUS[2],
+            n3 = in(reg) MODULUS[3],
+            c = out(reg) _,
+            t0 = out(reg) _,
+            t1 = out(reg) _,
+            t2 = out(reg) _,
+            t3 = out(reg) _,
+            options(pure, nomem, nostack),
+        );
+    }
+    [a0, a1, a2, a3]
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn sub_limbs(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+    let [mut a0, mut a1, mut a2, mut a3] = *a;
+    // SAFETY: register arithmetic only; no memory is read or written.
+    unsafe {
+        core::arch::asm!(
+            "subs {a0}, {a0}, {b0}",
+            "sbcs {a1}, {a1}, {b1}",
+            "sbcs {a2}, {a2}, {b2}",
+            "sbcs {a3}, {a3}, {b3}",
+            "sbc  {m}, xzr, xzr",
+            "and  {t0}, {n0}, {m}",
+            "and  {t1}, {n1}, {m}",
+            "and  {t2}, {n2}, {m}",
+            "and  {t3}, {n3}, {m}",
+            "adds {a0}, {a0}, {t0}",
+            "adcs {a1}, {a1}, {t1}",
+            "adcs {a2}, {a2}, {t2}",
+            "adc  {a3}, {a3}, {t3}",
+            a0 = inout(reg) a0,
+            a1 = inout(reg) a1,
+            a2 = inout(reg) a2,
+            a3 = inout(reg) a3,
+            b0 = in(reg) b[0],
+            b1 = in(reg) b[1],
+            b2 = in(reg) b[2],
+            b3 = in(reg) b[3],
+            n0 = in(reg) MODULUS[0],
+            n1 = in(reg) MODULUS[1],
+            n2 = in(reg) MODULUS[2],
+            n3 = in(reg) MODULUS[3],
+            m = out(reg) _,
+            t0 = out(reg) _,
+            t1 = out(reg) _,
+            t2 = out(reg) _,
+            t3 = out(reg) _,
+            options(pure, nomem, nostack),
+        );
+    }
+    [a0, a1, a2, a3]
+}
+
+/// r - x, and x itself where x is zero: `cneg_mod_256` with the flag set.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn neg_limbs(x: &[u64; 4]) -> [u64; 4] {
+    let [mut a0, mut a1, mut a2, mut a3] = *x;
+    // SAFETY: register arithmetic only; no memory is read or written.
+    unsafe {
+        core::arch::asm!(
+            "subs {t0}, {n0}, {a0}",
+            "sbcs {t1}, {n1}, {a1}",
+            "sbcs {t2}, {n2}, {a2}",
+            "sbc  {t3}, {n3}, {a3}",
+            "orr  {z0}, {a0}, {a1}",
+            "orr  {z1}, {a2}, {a3}",
+            "orr  {z0}, {z0}, {z1}",
+            "cmp  {z0}, #0",
+            "csel {a0}, {a0}, {t0}, eq",
+            "csel {a1}, {a1}, {t1}, eq",
+            "csel {a2}, {a2}, {t2}, eq",
+            "csel {a3}, {a3}, {t3}, eq",
+            a0 = inout(reg) a0,
+            a1 = inout(reg) a1,
+            a2 = inout(reg) a2,
+            a3 = inout(reg) a3,
+            n0 = in(reg) MODULUS[0],
+            n1 = in(reg) MODULUS[1],
+            n2 = in(reg) MODULUS[2],
+            n3 = in(reg) MODULUS[3],
+            z0 = out(reg) _,
+            z1 = out(reg) _,
+            t0 = out(reg) _,
+            t1 = out(reg) _,
+            t2 = out(reg) _,
+            t3 = out(reg) _,
+            options(pure, nomem, nostack),
+        );
+    }
+    [a0, a1, a2, a3]
+}
+
 impl Neg for &Fq {
     type Output = Fq;
 
     #[inline]
     fn neg(self) -> Fq {
-        let mut neg = *self;
-        unsafe { blst_fr_cneg(&mut neg.0, &self.0, true) };
-        neg
+        #[cfg(target_arch = "aarch64")]
+        {
+            Fq(blst_fr {
+                l: neg_limbs(&self.0.l),
+            })
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut neg = *self;
+            unsafe { blst_fr_cneg(&mut neg.0, &self.0, true) };
+            neg
+        }
     }
 }
 
@@ -316,14 +460,28 @@ impl Mul<&Fq> for &Fq {
 impl AddAssign<&Fq> for Fq {
     #[inline]
     fn add_assign(&mut self, rhs: &Fq) {
-        unsafe { blst_fr_add(&mut self.0, &self.0, &rhs.0) };
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.0.l = add_limbs(&self.0.l, &rhs.0.l);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        unsafe {
+            blst_fr_add(&mut self.0, &self.0, &rhs.0)
+        };
     }
 }
 
 impl SubAssign<&Fq> for Fq {
     #[inline]
     fn sub_assign(&mut self, rhs: &Fq) {
-        unsafe { blst_fr_sub(&mut self.0, &self.0, &rhs.0) };
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.0.l = sub_limbs(&self.0.l, &rhs.0.l);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        unsafe {
+            blst_fr_sub(&mut self.0, &self.0, &rhs.0)
+        };
     }
 }
 
@@ -910,6 +1068,85 @@ impl SerdeObject for Fq {
 
 #[cfg(test)]
 mod tests {
+    /// The inline add / sub / neg give blst's values: random elements, the
+    /// edges (0, 1, r - 1, sums at r), each against `blst_fr_add`,
+    /// `blst_fr_sub`, `blst_fr_cneg`.
+    #[test]
+    fn inline_add_sub_neg_are_blsts() {
+        use ff::Field;
+        use rand_core::SeedableRng;
+        let mut rng = rand_xorshift::XorShiftRng::from_seed([7u8; 16]);
+        let mut vals: Vec<Fq> = (0..2000).map(|_| Fq::random(&mut rng)).collect();
+        vals.extend([
+            Fq::ZERO,
+            Fq::ONE,
+            -Fq::ONE,
+            Fq::ONE + Fq::ONE,
+            -(Fq::ONE + Fq::ONE),
+        ]);
+        for (i, a) in vals.iter().enumerate() {
+            for b in vals.iter().skip(i % 7).step_by(97).chain([Fq::ZERO, -*a, *a].iter()) {
+                let (mut sum, mut diff, mut neg) = (
+                    blst::blst_fr::default(),
+                    blst::blst_fr::default(),
+                    blst::blst_fr::default(),
+                );
+                unsafe {
+                    blst::blst_fr_add(&mut sum, &a.0, &b.0);
+                    blst::blst_fr_sub(&mut diff, &a.0, &b.0);
+                    blst::blst_fr_cneg(&mut neg, &a.0, true);
+                }
+                assert_eq!((*a + b).0.l, sum.l, "add");
+                assert_eq!((*a - b).0.l, diff.l, "sub");
+                assert_eq!((-a).0.l, neg.l, "neg");
+            }
+        }
+    }
+
+    /// The same on limbs that are not reduced (any 256-bit value, which
+    /// `from_raw_bytes_unchecked` can produce): blst's carries and borrows,
+    /// including a sum that overflows 2^256.
+    #[test]
+    fn inline_add_sub_neg_are_blsts_unreduced() {
+        use rand_core::{RngCore, SeedableRng};
+        let mut rng = rand_xorshift::XorShiftRng::from_seed([9u8; 16]);
+        let r = MODULUS;
+        let top = 1u64 << 63;
+        let mut limbs: Vec<[u64; 4]> = vec![
+            [0, 0, 0, 0],
+            [u64::MAX; 4],
+            [0, 0, 0, top],
+            r,
+            [r[0] + 1, r[1], r[2], r[3]],
+            [r[0] - 1, r[1], r[2], r[3]],
+            [u64::MAX, u64::MAX, u64::MAX, r[3]],
+            [1, 0, 0, 0],
+        ];
+        limbs.extend((0..400).map(|_| {
+            [
+                rng.next_u64(),
+                rng.next_u64(),
+                rng.next_u64(),
+                rng.next_u64(),
+            ]
+        }));
+        for a in &limbs {
+            for b in &limbs {
+                let (fa, fb) = (Fq(blst_fr { l: *a }), Fq(blst_fr { l: *b }));
+                let (mut sum, mut diff, mut neg) =
+                    (blst_fr::default(), blst_fr::default(), blst_fr::default());
+                unsafe {
+                    blst::blst_fr_add(&mut sum, &fa.0, &fb.0);
+                    blst::blst_fr_sub(&mut diff, &fa.0, &fb.0);
+                    blst::blst_fr_cneg(&mut neg, &fa.0, true);
+                }
+                assert_eq!((fa + fb).0.l, sum.l, "add {a:x?} {b:x?}");
+                assert_eq!((fa - fb).0.l, diff.l, "sub {a:x?} {b:x?}");
+                assert_eq!((-fa).0.l, neg.l, "neg {a:x?}");
+            }
+        }
+    }
+
     use super::*;
     use crate::ff_ext::Legendre;
 
