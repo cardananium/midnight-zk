@@ -260,14 +260,85 @@ impl TryInto<Fq> for blst_scalar {
     }
 }
 
+// Addition, subtraction and negation inline on aarch64: the same values as
+// `blst_fr_add` / `blst_fr_sub` / `blst_fr_cneg` (reduced Montgomery limbs in,
+// reduced limbs out), without the call. Branch-free, as blst's assembly is: a
+// branch on the reduction mispredicts half the time on field elements. An
+// NTT's butterfly is one multiplication, one addition and one subtraction; on
+// a phone's cores the two calls cost the 2^22 transform 17-19 % (Galaxy S23,
+// 6 threads, 443 -> 368 ms; the M3 Max the same either way).
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn add_limbs(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+    let mut s = [0u64; 4];
+    let mut c = 0u64;
+    for i in 0..4 {
+        let t = a[i] as u128 + b[i] as u128 + c as u128;
+        s[i] = t as u64;
+        c = (t >> 64) as u64;
+    }
+    // a, b < r < 2^255: s < 2r < 2^256. Subtract r unless that borrows.
+    let mut d = [0u64; 4];
+    let mut br = 0u64;
+    for i in 0..4 {
+        let (x, b1) = s[i].overflowing_sub(MODULUS[i]);
+        let (y, b2) = x.overflowing_sub(br);
+        d[i] = y;
+        br = (b1 | b2) as u64;
+    }
+    let keep = 0u64.wrapping_sub(br);
+    [(d[0] & !keep) | (s[0] & keep), (d[1] & !keep) | (s[1] & keep), (d[2] & !keep) | (s[2] & keep), (d[3] & !keep) | (s[3] & keep)]
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+fn sub_limbs(a: &[u64; 4], b: &[u64; 4]) -> [u64; 4] {
+    let mut d = [0u64; 4];
+    let mut br = 0u64;
+    for i in 0..4 {
+        let (x, b1) = a[i].overflowing_sub(b[i]);
+        let (y, b2) = x.overflowing_sub(br);
+        d[i] = y;
+        br = (b1 | b2) as u64;
+    }
+    // Add r back where it borrowed.
+    let m = 0u64.wrapping_sub(br);
+    let mut s = [0u64; 4];
+    let mut c = 0u64;
+    for i in 0..4 {
+        let t = d[i] as u128 + (MODULUS[i] & m) as u128 + c as u128;
+        s[i] = t as u64;
+        c = (t >> 64) as u64;
+    }
+    s
+}
+
 impl Neg for &Fq {
     type Output = Fq;
 
     #[inline]
     fn neg(self) -> Fq {
-        let mut neg = *self;
-        unsafe { blst_fr_cneg(&mut neg.0, &self.0, true) };
-        neg
+        #[cfg(target_arch = "aarch64")]
+        {
+            // r - x, and 0 for 0.
+            let x = &self.0.l;
+            let mut d = [0u64; 4];
+            let mut br = 0u64;
+            for i in 0..4 {
+                let (a, b1) = MODULUS[i].overflowing_sub(x[i]);
+                let (y, b2) = a.overflowing_sub(br);
+                d[i] = y;
+                br = (b1 | b2) as u64;
+            }
+            let nonzero = 0u64.wrapping_sub(((x[0] | x[1] | x[2] | x[3]) != 0) as u64);
+            Fq(blst_fr { l: [d[0] & nonzero, d[1] & nonzero, d[2] & nonzero, d[3] & nonzero] })
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let mut neg = *self;
+            unsafe { blst_fr_cneg(&mut neg.0, &self.0, true) };
+            neg
+        }
     }
 }
 
@@ -316,14 +387,28 @@ impl Mul<&Fq> for &Fq {
 impl AddAssign<&Fq> for Fq {
     #[inline]
     fn add_assign(&mut self, rhs: &Fq) {
-        unsafe { blst_fr_add(&mut self.0, &self.0, &rhs.0) };
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.0.l = add_limbs(&self.0.l, &rhs.0.l);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        unsafe {
+            blst_fr_add(&mut self.0, &self.0, &rhs.0)
+        };
     }
 }
 
 impl SubAssign<&Fq> for Fq {
     #[inline]
     fn sub_assign(&mut self, rhs: &Fq) {
-        unsafe { blst_fr_sub(&mut self.0, &self.0, &rhs.0) };
+        #[cfg(target_arch = "aarch64")]
+        {
+            self.0.l = sub_limbs(&self.0.l, &rhs.0.l);
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        unsafe {
+            blst_fr_sub(&mut self.0, &self.0, &rhs.0)
+        };
     }
 }
 
@@ -910,6 +995,31 @@ impl SerdeObject for Fq {
 
 #[cfg(test)]
 mod tests {
+    /// The inline add / sub / neg give blst's values: random elements, the
+    /// edges (0, 1, r - 1, sums at r), each against `blst_fr_add`,
+    /// `blst_fr_sub`, `blst_fr_cneg`.
+    #[test]
+    fn inline_add_sub_neg_are_blsts() {
+        use ff::Field;
+        use rand_core::SeedableRng;
+        let mut rng = rand_xorshift::XorShiftRng::from_seed([7u8; 16]);
+        let mut vals: Vec<Fq> = (0..2000).map(|_| Fq::random(&mut rng)).collect();
+        vals.extend([Fq::ZERO, Fq::ONE, -Fq::ONE, Fq::ONE + Fq::ONE, -(Fq::ONE + Fq::ONE)]);
+        for (i, a) in vals.iter().enumerate() {
+            for b in vals.iter().skip(i % 7).step_by(97).chain([Fq::ZERO, -*a, *a].iter()) {
+                let (mut sum, mut diff, mut neg) = (blst::blst_fr::default(), blst::blst_fr::default(), blst::blst_fr::default());
+                unsafe {
+                    blst::blst_fr_add(&mut sum, &a.0, &b.0);
+                    blst::blst_fr_sub(&mut diff, &a.0, &b.0);
+                    blst::blst_fr_cneg(&mut neg, &a.0, true);
+                }
+                assert_eq!((*a + b).0.l, sum.l, "add");
+                assert_eq!((*a - b).0.l, diff.l, "sub");
+                assert_eq!((-a).0.l, neg.l, "neg");
+            }
+        }
+    }
+
     use super::*;
     use crate::ff_ext::Legendre;
 
